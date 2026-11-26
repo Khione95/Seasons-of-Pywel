@@ -1,0 +1,3 @@
+1.0.15
+- Fixed: after changing the season while playing (in the menu, or when the calendar turns), plants flickered between the old season and the new one as the game loaded them. The game kept asking for the season it had started with; the mod now answers with the current season's textures whichever one the game asks for
+- The season data is the same as 1.0.5 to 1.0.14: the plugin only download is enough

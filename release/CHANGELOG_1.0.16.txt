@@ -1,0 +1,4 @@
+1.0.16
+- Fixed (1.0.14): with DLSS frame generation, OptiScaler and other layers in front of the graphics card, nothing was changed on the card any more: no snow on the ground in winter, plants stuck in the season the game started with, distant trees slow to change
+- Fixed: deep snow came and went as you walked along the edge of a cold area. It now comes as soon as you are somewhere cold enough and only goes once you have been clearly out of such places for half a minute, or have travelled far
+- The season data is the same as 1.0.5 to 1.0.15: the plugin only download is enough

@@ -35,12 +35,12 @@
 // (COLDER_AT_FULL_DEPTH), and the line goes down as much.
 // ---------------------------------------------------------------------------
 
-// The game build these are for (the update of 2026-10-31; before it 6AE46DD0): the snow settings
+// The game build these are for (the update of 2026-11-26; before it 6AFDC0CF): the snow settings
 // and the climate maps are written, so another build is left alone.
-static const DWORD KNOWN_TIMESTAMP = 0x6AE58024, KNOWN_IMAGE_SIZE = 0x13EE0000;
-static const uintptr_t CLIMATE_VTABLE = 0x5E91AD0;
+static const DWORD KNOWN_TIMESTAMP = 0x6B07E5E9, KNOWN_IMAGE_SIZE = 0x13D05000;
+static const uintptr_t CLIMATE_VTABLE = 0x60A6940;
 static const uint32_t MAP_SIZE = 512;
-static const uintptr_t SNOW_START = 0x71AFF98, SNOW_FULL = 0x71AFFE8, DEEP_SNOW = 0x71B0038, DEEP_SNOW_FULL = 0x71B0088;
+static const uintptr_t SNOW_START = 0x73EAFF8, SNOW_FULL = 0x73EB048, DEEP_SNOW = 0x73EB098, DEEP_SNOW_FULL = 0x73EB0E8;
 static const float DEEP_SNOW_NONE = -45.0f;     // below winter's climate texture (-40): no deep snow
 
 // Each season's days and nights against the game's own (summer is hot).
@@ -89,7 +89,7 @@ static float* Global(uintptr_t rva) { return (float*)((uintptr_t)GetModuleHandle
 // The climate manager ([1471AEA58] +0x50 -> +0xF70) and the
 // camera it keeps (+0x1001F8: x, y, z). Before the 2026-10-30 update:
 // [146D69198] +0x40 -> +0xF68, the camera at +0x4001C8.
-static const uintptr_t CLIMATE_ROOT = 0x71B5CA8;
+static const uintptr_t CLIMATE_ROOT = 0x73F0D58;
 
 static bool Camera(float* x, float* z)
 {
@@ -176,6 +176,68 @@ static bool ColdestAround(const std::vector<uint32_t>& m, float* coldest, bool* 
 // texels are in the map the game gets (SHIFT, Deepened). Where the coldest
 // texel around is winter's, the line goes down as much, so the game's own
 // test takes the same places.
+// Whether deep snow is due where the player is. The game shows deep snow everywhere or
+// nowhere (winter's climate texture on the graphics card is the same cold all over), so
+// it is decided by the land around the camera - and decided once, with slack: taken as
+// it stood, deep snow came and went as the player walked along the edge of where it is
+// due, or when the camera could not be read for a moment (a player, 2026-11-16). It comes
+// at once in a place where it is due; it goes once the camera has been clearly out of
+// such places (DUE_MARGIN degrees warmer than the line) for DUE_HOLD_MS, at once after
+// travelling far (fast travel, a load) to such a place, and when the snow has melted.
+static const float DUE_MARGIN = 2.0f;
+static const DWORD DUE_HOLD_MS = 30000;
+static const float DUE_TRAVEL = 1500.0f;        // metres between two looks: travelled, decided anew
+static bool g_due = false, g_dueWintry = false;
+static DWORD g_outsideSince = 0;
+static float g_dueX = 0, g_dueZ = 0;
+static bool g_dueAt = false;
+
+static bool DeepSnowDue(const std::vector<uint32_t>& land, int percent, float line)
+{
+    if (percent <= 0)
+    {
+        g_due = false;
+        g_outsideSince = 0;
+        return false;
+    }
+
+    float coldest = 0, x = 0, z = 0;
+    bool wintry = false;
+
+    // The camera not readable (a menu, a load): as it was.
+    if (!Camera(&x, &z) || !ColdestAround(land, &coldest, &wintry))
+        return g_due;
+
+    bool travelled = g_dueAt && (fabsf(x - g_dueX) > DUE_TRAVEL || fabsf(z - g_dueZ) > DUE_TRAVEL);
+    g_dueX = x;
+    g_dueZ = z;
+    g_dueAt = true;
+    DWORD now = GetTickCount();
+
+    if (coldest < line)
+    {
+        g_due = true;
+        g_dueWintry = wintry;
+        g_outsideSince = 0;
+    }
+    else if (g_due && (travelled || coldest > line + DUE_MARGIN))
+    {
+        if (travelled)
+            g_due = false;
+        else if (!g_outsideSince)
+            g_outsideSince = now ? now : 1;
+        else if ((LONG)(now - g_outsideSince) >= (LONG)DUE_HOLD_MS)
+            g_due = false;
+
+        if (!g_due)
+            g_outsideSince = 0;
+    }
+    else
+        g_outsideSince = 0;     // at the edge: it stays
+
+    return g_due;
+}
+
 static void SnowLine(Season season, const std::vector<uint32_t>& land, int percent, float colder)
 {
     if (!g_snowRead)
@@ -195,20 +257,21 @@ static void SnowLine(Season season, const std::vector<uint32_t>& land, int perce
 
     if (season == WINTER)
     {
-        float coldest;
-        bool wintry = false;
-        bool due = percent > 0 && ColdestAround(land, &coldest, &wintry) && coldest < line;
-
-        if (!due)
+        if (!DeepSnowDue(land, percent, line))
         {
             wantDeep = DEEP_SNOW_NONE;
             wantDeepFull = DEEP_SNOW_NONE - 5.0f;
         }
-        else if (wintry)
+        else if (g_dueWintry)
         {
             wantDeep = line - colder;
             wantDeepFull = wantDeep - 10.0f;
         }
+    }
+    else
+    {
+        g_due = false;
+        g_outsideSince = 0;
     }
 
     if (*Global(SNOW_START) != g_gameStart || *Global(SNOW_FULL) != g_gameFull || *Global(DEEP_SNOW) != wantDeep ||
@@ -464,7 +527,28 @@ static bool Bring(uintptr_t o, const uint32_t* m, size_t count)
 {
     __try
     {
+        // Still a climate map (the game may have let it go since it was found - a world
+        // unloading - and used its memory for something else: a megabyte written over that
+        // would be the game's own data), its texels still plain memory of that size, and
+        // still a climate map's: the wind (bits 8-15) is the game's own in every season's
+        // map, so a map's texels agree with the season's there.
+        if (!IsMap(o, (uintptr_t)GetModuleHandleW(NULL) + CLIMATE_VTABLE))
+            return false;
+
         uint32_t* t = *(uint32_t**)(o + 0x18);
+        MEMORY_BASIC_INFORMATION mbi;
+
+        if (VirtualQuery(t, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE ||
+            (uint8_t*)t + count * 4 > (uint8_t*)mbi.BaseAddress + mbi.RegionSize)
+            return false;
+
+        size_t same = 0, sampled = 0;
+
+        for (size_t i = 0; i < count; i += count / 64 + 1, ++sampled)
+            same += ((t[i] ^ m[i]) & 0xFF00) == 0;
+
+        if (same * 10 < sampled * 9)
+            return false;
 
         if (memcmp(t, m, count * 4) == 0)
             return false;

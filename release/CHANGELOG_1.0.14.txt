@@ -1,0 +1,10 @@
+1.0.14
+- Fixed: at the main menu the season went to summer (the game shows "day 1" there), so a save in another season loaded with summer's plants and changed over as the loading screen ended. The season now stays the one last shown until a save's day is known
+- Fixed: opening the Control Menu and pressing Enter switched "By the day" to a fixed season without a word
+- Textures the game has changed since the season data was made now keep the game's own, new picture (21 distant trees and plants since the 13 November update showed their old picture on new models); the log names them
+- A texture another mod replaces through DMM is left to that mod, and the log names it
+- Works on top of other plugins that hook the same weather functions (before, the season's weather switched off)
+- Fixed: the snow depth could drop to none after a loading screen that moved the time on
+- Fixed: the Control Menu took the keyboard when it could not be drawn (frame generation); a key held while it opened stayed pressed in the game; its keys were dead after the game made a new window
+- Safer file serving, season changes on the graphics card and climate writes (rare crashes around loading screens and season changes); a broken or partial copy of the season data is detected and left unused
+- The season data is the same as 1.0.5 to 1.0.13: the plugin only download is enough

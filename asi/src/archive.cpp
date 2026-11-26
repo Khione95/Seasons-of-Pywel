@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "MinHook.h"
@@ -77,7 +78,8 @@ struct IndexFile
     uint64_t listAt = 0, listEnd = 0;   // the file list in the file
     uint64_t signatureAt = 0;           // the signature's place in the file
     uint8_t signature[48] = {};
-    bool located = false;               // the game's copy was looked for
+    bool located = false;               // the game's copy was found (or looked for often enough)
+    int searches = 0;                   // how often it was looked for
 };
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -258,6 +260,7 @@ static std::wstring g_dataFolder;
 static std::wstring g_gameFolder;   // lower case; the DLC's groups (dlc\dlc_01\0000) are not the game's
 
 static std::vector<Region*> g_regions;
+static bool g_dataBroken = false;      // a data file shorter than its index says
 
 struct Pair
 {
@@ -282,6 +285,303 @@ static Record* RecordAt(IndexFile& f, uint64_t offset, int size, const uint8_t* 
 
     f.records.push_back(r);
     return &f.records.back();
+}
+
+// ---------------------------------------------------------------------------
+// The season data against the game it runs in. Every season, summer too, is
+// served from the data, so a texture the game has changed since the data was
+// made showed its old picture all year (21 tree impostors after the game's
+// 2026-11-13 update - on new models), and one that changed its size would get
+// the old mip sizes with the game's new header. The game's own sizes of each
+// texture when the data was made are known: from originals.txt next to the data
+// (tools/originals.py, shipped with the data from now on), or for the data
+// already released (told by its seasons.idx) from the table built in. A texture
+// whose entry in the game's index is not that any more is left alone: it keeps
+// the game's own picture all year until the data is made again. Data without
+// either is checked by the size alone.
+// ---------------------------------------------------------------------------
+
+struct Original
+{
+    uint64_t key;               // of "group|path"
+    uint32_t stored, size;
+};
+
+#include "originals_data.inc"
+
+static std::unordered_map<uint64_t, Original> g_originals;
+static bool g_originalsKnown = false;
+static std::unordered_set<std::string> g_changed;      // "group|path": left to the game
+static SRWLOCK g_changedLock = SRWLOCK_INIT;
+
+static uint64_t Fnv64(const void* data, size_t size, uint64_t h = 0xCBF29CE484222325ull)
+{
+    const uint8_t* b = (const uint8_t*)data;
+
+    for (size_t i = 0; i < size; ++i)
+        h = (h ^ b[i]) * 0x100000001B3ull;
+
+    return h;
+}
+
+static std::string ChangedKey(const std::string& group, const std::string& path)
+{
+    std::string key = group + "|" + path;
+
+    for (char& c : key)
+        c = (char)tolower((unsigned char)c);
+
+    return key;
+}
+
+static void LoadOriginals(const std::wstring& folder, const std::vector<uint8_t>& idx)
+{
+    FILE* f = NULL;
+
+    if (_wfopen_s(&f, (folder + L"\\originals.txt").c_str(), L"r") == 0 && f)
+    {
+        char line[1024];
+
+        while (fgets(line, sizeof(line), f))
+        {
+            char group[16], path[512];
+            unsigned stored, size;
+
+            if (line[0] == '#' || sscanf_s(line, "%15[^|]|%511[^|]|%u|%u", group, (unsigned)sizeof(group), path, (unsigned)sizeof(path), &stored,
+                                           &size) != 4)
+                continue;
+
+            std::string key = ChangedKey(group, path);
+            g_originals[Fnv64(key.data(), key.size())] = { 0, stored, size };
+        }
+
+        fclose(f);
+        g_originalsKnown = !g_originals.empty();
+
+        if (g_originalsKnown)
+        {
+            Log("season data: the game's own sizes of %zu textures are known (originals.txt)", g_originals.size());
+            return;
+        }
+    }
+
+    if (idx.size() == ORIGINALS_IDX_SIZE && Fnv64(idx.data(), idx.size()) == ORIGINALS_IDX_HASH)
+    {
+        for (const Original& o : ORIGINALS)
+            g_originals[o.key] = o;
+
+        g_originalsKnown = true;
+        Log("season data: the released data (1.0.5 to 1.0.13) - the game's own sizes of its %zu textures are known", g_originals.size());
+        return;
+    }
+
+    Log("season data: not a data set whose textures' own sizes are known - changed textures are told by their size alone");
+}
+
+// Whether the game's entry for a texture is no longer the one the data was made from.
+static bool ChangedInGame(const std::string& group, const std::string& path, uint32_t stored, uint32_t size, uint32_t dataSize)
+{
+    if (g_originalsKnown)
+    {
+        std::string key = ChangedKey(group, path);
+        auto it = g_originals.find(Fnv64(key.data(), key.size()));
+
+        if (it != g_originals.end())
+            return it->second.stored != stored || it->second.size != size;
+    }
+
+    return dataSize != 0 && dataSize != size;
+}
+
+// The files another mod replaces through the mod manager (DMM's runtime plugin answers
+// the game's reads of the files listed in bin64\\dmm\\manifest.tsv, lines "file <game
+// path> <file>", before the index is asked). For a texture of the season data that means
+// the other mod's picture is the one shown, all year - and the index entry and mip sizes
+// written for the season's copy would belong to a file that is never read. Such a
+// texture is left alone altogether, and said so.
+static std::unordered_set<std::string> g_modded;       // game paths, lower case
+
+static void LoadModManifest(const std::wstring& root)
+{
+    FILE* f = NULL;
+
+    if (_wfopen_s(&f, (root + L"\\bin64\\dmm\\manifest.tsv").c_str(), L"rb") != 0 || !f)
+        return;
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::string text;
+
+    if (size > 0 && size < 256 * 1024 * 1024)
+    {
+        text.resize((size_t)size);
+
+        if (fread(&text[0], 1, text.size(), f) != text.size())
+            text.clear();
+    }
+
+    fclose(f);
+
+    for (size_t at = 0; at < text.size();)
+    {
+        size_t end = text.find('\n', at);
+
+        if (end == std::string::npos)
+            end = text.size();
+
+        if (text.compare(at, 5, "file\t") == 0)
+        {
+            size_t tab = text.find('\t', at + 5);
+
+            if (tab != std::string::npos && tab < end)
+            {
+                std::string path = text.substr(at + 5, tab - at - 5);
+
+                for (char& c : path)
+                    c = c == '\\' ? '/' : (char)tolower((unsigned char)c);
+
+                g_modded.insert(path);
+            }
+        }
+
+        at = end + 1;
+    }
+
+    Log("mod manager: %zu game files are replaced by other mods (DMM's manifest)", g_modded.size());
+}
+
+// ---------------------------------------------------------------------------
+// The season a read is answered with. The game's index names one version of a
+// texture (its place in the data); a season change rewrote the index in the
+// game's memory. On the game's builds since autumn 2026 the plugin no longer
+// finds the game's own copy of the index ("looked for the game's index copies:
+// 0 found"), so the game went on asking for the season it started with: after a
+// change in the menu the plants came in as the old season's and were repainted
+// on the graphics card a second later - they flickered between the two as the
+// game streamed them (a player's summer between winter's brown leaves and
+// green, 2026-11-14). Every version of a texture has the same stored size and
+// mip sizes (only the climate texture's differ), so which one is asked for does
+// not matter: a read anywhere in one version is answered with the same bytes of
+// the current season's version. The index in the game's memory may then name
+// any season.
+// ---------------------------------------------------------------------------
+
+struct DatFile
+{
+    uint64_t start, end;        // in the group's data file
+    uint32_t texture;           // index into the group's textures
+    Season season;
+};
+
+struct DatTexture
+{
+    uint64_t start[SEASON_COUNT];   // each season's version, ~0: none
+    bool same;                      // every version of one size (they can stand in for each other)
+};
+
+struct DatTable
+{
+    std::vector<DatFile> files;         // by start
+    std::vector<DatTexture> textures;
+};
+
+static std::unordered_map<std::string, DatTable> g_datTables;      // by group
+static volatile LONG g_answeredOther = 0;
+
+static void BuildDatTables()
+{
+    for (auto& [group, files] : g_data)
+    {
+        DatTable& table = g_datTables[group];
+        std::unordered_map<std::string, uint32_t> ids;
+        std::vector<uint32_t> stored;
+
+        for (const SeasonFile& sf : files)
+        {
+            auto it = ids.find(sf.path);
+            uint32_t id;
+
+            if (it == ids.end())
+            {
+                id = (uint32_t)table.textures.size();
+                ids[sf.path] = id;
+                DatTexture tex;
+
+                for (uint64_t& s : tex.start)
+                    s = ~0ull;
+
+                tex.same = sf.path != "texture/climate_texture_1.dds";
+                table.textures.push_back(tex);
+                stored.push_back(sf.stored);
+            }
+            else
+                id = it->second;
+
+            if (sf.stored != stored[id])
+                table.textures[id].same = false;
+
+            table.textures[id].start[sf.which] = sf.offset;
+            table.files.push_back({ sf.offset, sf.offset + sf.stored, id, sf.which });
+        }
+
+        std::sort(table.files.begin(), table.files.end(), [](const DatFile& a, const DatFile& b) { return a.start < b.start; });
+    }
+}
+
+// Where in the data file the bytes at `pos` are taken from in `season`, and how many
+// bytes from there go the same way (up to `end`).
+static uint64_t SeasonSource(const DatTable* table, uint64_t pos, uint64_t end, Season season, uint64_t* run)
+{
+    *run = end - pos;
+
+    if (!table || table->files.empty())
+        return pos;
+
+    // The first file starting after pos; the one before it may hold pos.
+    size_t lo = 0, hi = table->files.size();
+
+    while (lo < hi)
+    {
+        size_t mid = (lo + hi) / 2;
+
+        if (table->files[mid].start <= pos)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+
+    uint64_t next = lo < table->files.size() ? table->files[lo].start : ~0ull;
+
+    if (lo == 0 || pos >= table->files[lo - 1].end)
+    {
+        // Between two files (padding): as it stands, up to the next file.
+        if (next < end)
+            *run = next - pos;
+
+        return pos;
+    }
+
+    const DatFile& f = table->files[lo - 1];
+    const DatTexture& tex = table->textures[f.texture];
+
+    if (f.end < end)
+        *run = f.end - pos;
+
+    if (!tex.same)
+        return pos;
+
+    // The season's version; a season without one (winter for many plants) shows summer's.
+    uint64_t start = tex.start[season] != ~0ull ? tex.start[season] : tex.start[SUMMER];
+
+    if (start == ~0ull || start == f.start)
+        return pos;
+
+    if (InterlockedIncrement(&g_answeredOther) <= 3)
+        Log("a read of %s's version of a texture answered with %s's (the game's index still names %s)", SEASON_NAMES[f.season],
+            SEASON_NAMES[season], SEASON_NAMES[f.season]);
+
+    return start + (pos - f.start);
 }
 
 static void LoadSeasonData(const std::wstring& folder)
@@ -333,6 +633,58 @@ static void LoadSeasonData(const std::wstring& folder)
 
     fclose(f);
     Log("season data: %d files", n);
+
+    // A data file shorter than the index says (a broken or partial copy, another
+    // version's): reads past its end gave zeros to the game's unpacker. That group's
+    // textures stay the game's own.
+    for (auto it = g_data.begin(); it != g_data.end();)
+    {
+        std::wstring dat = folder + L"\\";
+
+        for (char c : it->first)
+            dat += (wchar_t)c;
+
+        dat += L".dat";
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        uint64_t datSize = GetFileAttributesExW(dat.c_str(), GetFileExInfoStandard, &fa) ? ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow : 0;
+        size_t past = 0;
+
+        for (const SeasonFile& sf : it->second)
+            past += sf.offset + sf.stored > datSize;
+
+        if (past)
+        {
+            Log("season data: %s.dat is %llu bytes, %zu of its %zu files reach past its end - a broken or partial copy of the data: this group's "
+                "textures stay the game's own. Install the whole package again.", it->first.c_str(), datSize, past, it->second.size());
+            g_dataBroken = true;
+            it = g_data.erase(it);
+        }
+        else
+            ++it;
+    }
+
+    std::vector<uint8_t> idx;
+    FILE* whole = NULL;
+
+    if (_wfopen_s(&whole, (folder + L"\\seasons.idx").c_str(), L"rb") == 0 && whole)
+    {
+        fseek(whole, 0, SEEK_END);
+        long size = ftell(whole);
+        fseek(whole, 0, SEEK_SET);
+
+        if (size > 0 && size < 64 * 1024 * 1024)
+        {
+            idx.resize((size_t)size);
+
+            if (fread(idx.data(), 1, idx.size(), whole) != idx.size())
+                idx.clear();
+        }
+
+        fclose(whole);
+    }
+
+    LoadOriginals(folder, idx);
+    BuildDatTables();
 }
 
 // One group's index: the entries of the files the seasons change.
@@ -512,6 +864,7 @@ static void ScanPamt(const std::wstring& path, const std::string& group, const s
     out.path = Lower(path);
     out.records.reserve(wanted.size() + 2);
     int found = 0;
+    std::vector<std::string> changedNames, moddedNames;
 
     for (uint32_t fo = 0; fo < folderCount; ++fo)
     {
@@ -548,8 +901,55 @@ static void ScanPamt(const std::wstring& path, const std::string& group, const s
             // The entry, less its name: offset, stored size, size, archive,
             // flags, extension.
             uint64_t at = filesAt + 20 * (uint64_t)i + 4;
+            bool climate = full == "texture/climate_texture_1.dds";
+
+            // Changed in the game since the data was made: the game's own stays (the
+            // climate texture's entry is the game's own anyway; said, not left out).
+            {
+                uint32_t dataSize = 0;
+
+                for (const SeasonFile* sf : it->second)
+                    if (sf->which == SUMMER)
+                        dataSize = sf->size;
+
+                // Another mod's file is the one the game gets: left to it.
+                std::string lower = full;
+
+                for (char& c : lower)
+                    c = (char)tolower((unsigned char)c);
+
+                if (g_modded.count(lower))
+                {
+                    if (climate)
+                        Log("season data: another mod replaces the game's climate texture - snow and temperatures may not match that mod's");
+                    else
+                    {
+                        AcquireSRWLockExclusive(&g_changedLock);
+                        g_changed.insert(ChangedKey(group, full));
+                        ReleaseSRWLockExclusive(&g_changedLock);
+                        moddedNames.push_back(full.substr(full.rfind('/') + 1));
+                        continue;
+                    }
+                }
+
+                if (ChangedInGame(group, full, U32(d + at + 4), U32(d + at + 8), climate ? 0 : dataSize))
+                {
+                    if (climate)
+                        Log("season data: the game's climate texture is not the one the data was made from - snow and temperatures may be off "
+                            "until the data is made again");
+                    else
+                    {
+                        AcquireSRWLockExclusive(&g_changedLock);
+                        g_changed.insert(ChangedKey(group, full));
+                        ReleaseSRWLockExclusive(&g_changedLock);
+                        changedNames.push_back(full.substr(full.rfind('/') + 1));
+                        continue;
+                    }
+                }
+            }
+
             Record* r = RecordAt(out, at, 16, d + at);
-            r->climate = full == "texture/climate_texture_1.dds";
+            r->climate = climate;
 
             // Each season's version; a season without one (winter for the
             // plants) takes the summer copy: never the game's own file, whose
@@ -624,6 +1024,28 @@ static void ScanPamt(const std::wstring& path, const std::string& group, const s
     memcpy(check.probe, d + 12 + check.probeAt, sizeof(check.probe));
     g_checked.push_back(check);
     Log("index %S: %d of %zu season paths found", path.c_str(), found, wanted.size());
+
+    if (!moddedNames.empty())
+    {
+        std::string names;
+
+        for (size_t i = 0; i < moddedNames.size() && i < 30; ++i)
+            names += (i ? ", " : "") + moddedNames[i];
+
+        Log("season data %s: %zu texture(s) another mod replaces keep that mod's picture all year: %s%s", group.c_str(), moddedNames.size(),
+            names.c_str(), moddedNames.size() > 30 ? ", ..." : "");
+    }
+
+    if (!changedNames.empty())
+    {
+        std::string names;
+
+        for (size_t i = 0; i < changedNames.size() && i < 30; ++i)
+            names += (i ? ", " : "") + changedNames[i];
+
+        Log("season data %s: %zu texture(s) the game has changed since the data was made keep the game's own picture all year: %s%s",
+            group.c_str(), changedNames.size(), names.c_str(), changedNames.size() > 30 ? ", ..." : "");
+    }
     out.listAt = filesAt;
     out.listEnd = filesAt + 20 * (uint64_t)fileCount;
 
@@ -719,6 +1141,7 @@ static void Scan(bool indexes)
     // The season data: bin64\Seasons\data
     std::wstring dataFolder = std::wstring(exe).substr(0, std::wstring(exe).rfind('\\')) + L"\\Seasons\\data";
     g_dataFolder = dataFolder;
+    LoadModManifest(root);
     LoadSeasonData(dataFolder);
 
     if (!indexes)
@@ -983,6 +1406,20 @@ struct Pending
 static SRWLOCK g_pendingLock = SRWLOCK_INIT;
 static std::vector<Pending> g_pending;
 
+static void ForgetPending(LPOVERLAPPED ov, HANDLE h)
+{
+    AcquireSRWLockExclusive(&g_pendingLock);
+
+    for (size_t i = g_pending.size(); i-- > 0;)
+        if (ov ? g_pending[i].ov == ov : g_pending[i].handle == h)
+            g_pending.erase(g_pending.begin() + i);
+
+    ReleaseSRWLockExclusive(&g_pendingLock);
+}
+
+// An index read that was pending, now complete: its buffer is patched.
+static void PendingCompleted(HANDLE h, LPOVERLAPPED ov, LPDWORD got);
+
 static HANDLE WINAPI HookCreateFileW(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE t)
 {
     HANDLE h = g_createFileW(name, access, share, sa, disp, flags, t);
@@ -1042,6 +1479,7 @@ struct Served
     DWORD want;
     uint64_t at;
     uint32_t check;     // the first bytes as filled
+    HANDLE handle;
 };
 
 static SRWLOCK g_servedLock = SRWLOCK_INIT;
@@ -1049,6 +1487,25 @@ static std::vector<Served> g_servedList;
 static volatile LONG g_overwritten = 0, g_refilled = 0;
 
 static void Fill(Region* r, uint8_t* buffer, DWORD want, uint64_t at);
+
+struct Pending;
+static void ForgetPending(LPOVERLAPPED ov, HANDLE h);
+
+// A read that will not be collected any more: cancelled or failed, its handle closed, or
+// its OVERLAPPED used for a new read. Its record must go - kept, the next completion on
+// that OVERLAPPED filled the OLD read's buffer (freed by then, or another read's) and
+// every later one came out one read behind. ov NULL: all of a handle's.
+static void ForgetRead(LPOVERLAPPED ov, HANDLE h)
+{
+    AcquireSRWLockExclusive(&g_servedLock);
+
+    for (size_t i = g_servedList.size(); i-- > 0;)
+        if (ov ? g_servedList[i].ov == ov : g_servedList[i].handle == h)
+            g_servedList.erase(g_servedList.begin() + i);
+
+    ReleaseSRWLockExclusive(&g_servedLock);
+    ForgetPending(ov, h);
+}
 
 static void Completed(LPOVERLAPPED ov)
 {
@@ -1073,13 +1530,20 @@ static void Completed(LPOVERLAPPED ov)
     uint32_t now = 0;
     SafeCopy(&now, sv.buffer, sv.want < 4 ? sv.want : 4);
 
-    if (now != sv.check && InterlockedIncrement(&g_overwritten) <= 10)
+    // The real read goes into a scratch buffer, so the game's buffer still holds the
+    // season data: filled again only if something wrote over it meanwhile.
+    if (now == sv.check)
+        return;
+
+    if (InterlockedIncrement(&g_overwritten) <= 10)
         Log("served read at +%llu of %s/%u was overwritten before the game looked (%08X, filled %08X)",
             sv.at - sv.region->base, sv.region->group.c_str(), sv.region->paz, now, sv.check);
 
     Fill(sv.region, sv.buffer, sv.want, sv.at);
     InterlockedIncrement(&g_refilled);
 }
+
+static volatile LONG g_readFailed = 0;
 
 static void Fill(Region* r, uint8_t* buffer, DWORD want, uint64_t at)
 {
@@ -1096,18 +1560,36 @@ static void Fill(Region* r, uint8_t* buffer, DWORD want, uint64_t at)
             if (from + n > r->datEnd)
                 n = r->datEnd - from;
 
+            auto found = g_datTables.find(r->group);
+            const DatTable* table = found != g_datTables.end() ? &found->second : NULL;
+            Season season = (Season)g_season;
             AcquireSRWLockExclusive(&r->lock);
 
             if (!r->handle)
                 r->handle = g_createFileW(r->dat.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
 
-            DWORD read = 0;
-            LARGE_INTEGER pos;
-            pos.QuadPart = (LONGLONG)from;
+            // Piece by piece: each texture's bytes from the current season's version (see
+            // SeasonSource), whichever version the game asked for.
+            for (uint64_t at2 = from, end = from + n; at2 < end;)
+            {
+                uint64_t run = 0;
+                uint64_t source = SeasonSource(table, at2, end, season, &run);
+                DWORD read = 0;
+                LARGE_INTEGER pos;
+                pos.QuadPart = (LONGLONG)source;
 
-            if (r->handle == INVALID_HANDLE_VALUE || !SetFilePointerEx(r->handle, pos, NULL, FILE_BEGIN) ||
-                !g_readFile(r->handle, buffer + skip, (DWORD)n, &read, NULL))
-                Log("season data %s: read failed at %llu", r->group.c_str(), from);
+                if (!run)
+                    break;
+
+                if (r->handle == INVALID_HANDLE_VALUE || !SetFilePointerEx(r->handle, pos, NULL, FILE_BEGIN) ||
+                    !g_readFile(r->handle, buffer + skip + (size_t)(at2 - from), (DWORD)run, &read, NULL) || read != (DWORD)run)
+                {
+                    if (InterlockedIncrement(&g_readFailed) <= 10)
+                        Log("season data %s: read failed at %llu", r->group.c_str(), source);
+                }
+
+                at2 += run;
+            }
 
             ReleaseSRWLockExclusive(&r->lock);
         }
@@ -1135,7 +1617,7 @@ static BOOL Serve(Region* r, HANDLE h, uint8_t* buffer, DWORD want, LPDWORD got,
     // event or a completion port). A real read of the same length, from the
     // start of the archive into a scratch buffer, brings that notice; the
     // game's buffer already holds the season data.
-    Served sv = { ov, r, buffer, want, at, 0 };
+    Served sv = { ov, r, buffer, want, at, 0, h };
     SafeCopy(&sv.check, buffer, want < 4 ? want : 4);
     AcquireSRWLockExclusive(&g_servedLock);
     g_servedList.push_back(sv);
@@ -1152,12 +1634,19 @@ static BOOL Serve(Region* r, HANDLE h, uint8_t* buffer, DWORD want, LPDWORD got,
 
     if (ok)
         Completed(ov);
+    else if (error != ERROR_IO_PENDING)
+        ForgetRead(ov, h);      // the read was not started: nothing will be collected
+
     SetLastError(error);
     return ok;
 }
 
 static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buffer, DWORD want, LPDWORD got, LPOVERLAPPED ov)
 {
+    // A new read on this OVERLAPPED: whatever was kept for an earlier one is stale.
+    if (ov)
+        ForgetRead(ov, h);
+
     if (Region* r = RegionOf(h))
     {
         uint64_t at = 0;
@@ -1216,51 +1705,70 @@ static BOOL WINAPI HookReadFile(HANDLE h, LPVOID buffer, DWORD want, LPDWORD got
 typedef BOOL(WINAPI* GetOverlappedResultExFn)(HANDLE, LPOVERLAPPED, LPDWORD, DWORD, BOOL);
 static GetOverlappedResultExFn g_getOverlappedResultEx = NULL;
 
+static void PendingCompleted(HANDLE h, LPOVERLAPPED ov, LPDWORD got)
+{
+    Pending p = {};
+    bool found = false;
+    AcquireSRWLockExclusive(&g_pendingLock);
+
+    for (size_t i = 0; i < g_pending.size(); ++i)
+        if (g_pending[i].handle == h && g_pending[i].ov == ov)
+        {
+            p = g_pending[i];
+            g_pending.erase(g_pending.begin() + i);
+            found = true;
+            break;
+        }
+
+    ReleaseSRWLockExclusive(&g_pendingLock);
+
+    if (found && got)
+        Patch(p.file, p.at, p.buffer, *got);
+}
+
+// A completion collected: the served read's bookkeeping, a pending index read's patch.
+// A read that failed for good (cancelled, the handle closing) is forgotten.
+static void Collected(HANDLE h, LPOVERLAPPED ov, LPDWORD got, BOOL ok)
+{
+    DWORD error = GetLastError();
+
+    if (ok)
+    {
+        Completed(ov);
+        PendingCompleted(h, ov, got);
+    }
+    else if (error != ERROR_IO_INCOMPLETE && error != WAIT_TIMEOUT && error != WAIT_IO_COMPLETION && ov)
+    {
+        ForgetRead(ov, h);
+    }
+
+    SetLastError(error);
+}
+
 static BOOL WINAPI HookGetOverlappedResultEx(HANDLE h, LPOVERLAPPED ov, LPDWORD got, DWORD ms, BOOL alertable)
 {
     BOOL ok = g_getOverlappedResultEx(h, ov, got, ms, alertable);
-
-    if (ok)
-        Completed(ov);
-
+    Collected(h, ov, got, ok);
     return ok;
 }
 
 static BOOL WINAPI HookGetOverlappedResult(HANDLE h, LPOVERLAPPED ov, LPDWORD got, BOOL wait)
 {
     BOOL ok = g_getOverlappedResult(h, ov, got, wait);
-
-    if (ok)
-        Completed(ov);
-
-    if (ok)
-    {
-        Pending p = {};
-        bool found = false;
-        AcquireSRWLockExclusive(&g_pendingLock);
-
-        for (size_t i = 0; i < g_pending.size(); ++i)
-            if (g_pending[i].handle == h && g_pending[i].ov == ov)
-            {
-                p = g_pending[i];
-                g_pending.erase(g_pending.begin() + i);
-                found = true;
-                break;
-            }
-
-        ReleaseSRWLockExclusive(&g_pendingLock);
-
-        if (found && got)
-            Patch(p.file, p.at, p.buffer, *got);
-    }
-
+    Collected(h, ov, got, ok);
     return ok;
 }
 
 static BOOL WINAPI HookCloseHandle(HANDLE h)
 {
-    if (FileOf(h) >= 0)
+    bool index = FileOf(h) >= 0;
+
+    if (index)
         Forget(h);
+
+    // Reads of it not collected yet never will be.
+    if (index || RegionOf(h))
+        ForgetRead(NULL, h);
 
     if (RegionOf(h))
     {
@@ -1353,7 +1861,7 @@ static HANDLE WINAPI HookCreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES s
 // The game's hashlittle(data, size, 0xC5EDE) (rva 1545560; 1542450 on the 2026-10-30 update's last patch), which its index
 // check uses (the file from byte 12): for an index the seasons
 // change, the hash the file has on disk.
-static const uintptr_t INDEX_HASH = 0x1545560;
+static const uintptr_t INDEX_HASH = 0x160FFF0;
 static const unsigned char INDEX_HASH_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89,
                                                   0x7C, 0x24, 0x18, 0x8D, 0x9A, 0xCD, 0x1D, 0xBA, 0xDE };
 
@@ -1532,22 +2040,35 @@ static void LocateCopies()
             continue;
 
         for (IndexFile* f : files)
-            found += FindCopyIn(base, size, f);
+        {
+            int n = FindCopyIn(base, size, f);
+            found += n;
+
+            if (n)
+                f->located = true;
+        }
     }
 
+    // Not found (the first season change came before the game had its copy): looked for
+    // again at the next changes, a few times - marked as done at once, a copy the game
+    // made later was never found and season changes did not reach those textures.
     for (IndexFile* f : files)
-        f->located = true;
+        if (!f->located && ++f->searches >= 5)
+            f->located = true;
 
     Log("looked for the game's index copies: %d found in %lu ms", found, GetTickCount() - started);
 }
 
-static void ApplySeason(Season season);
+static Season ApplySeason();
 
-static DWORD WINAPI SwitchThread(LPVOID p)
+// Several changes asked for in a row each have their thread: each applies the season
+// chosen last (not the one it was started for - whichever came last would win, and the
+// world could show another season than the menu).
+static DWORD WINAPI SwitchThread(LPVOID)
 {
-    ApplySeason((Season)(INT_PTR)p);
-    GpuSeasonChanged((Season)(INT_PTR)p);
-    ClimateSeasonChanged((Season)(INT_PTR)p);
+    Season season = ApplySeason();
+    GpuSeasonChanged(season);
+    ClimateSeasonChanged(season);
     return 0;
 }
 
@@ -1565,8 +2086,17 @@ std::vector<SeasonFileRef> ArchiveListSeasonFiles()
 
             dat += L".dat";
 
+            // Not the textures left to the game (changed there since the data was made):
+            // nothing of them is brought onto the graphics card either.
             for (const SeasonFile& sf : files)
-                out.push_back({ group, sf.path, sf.which, dat, sf.offset, sf.stored, sf.size });
+            {
+                AcquireSRWLockShared(&g_changedLock);
+                bool changed = g_changed.count(ChangedKey(group, sf.path)) != 0;
+                ReleaseSRWLockShared(&g_changedLock);
+
+                if (!changed)
+                    out.push_back({ group, sf.path, sf.which, dat, sf.offset, sf.stored, sf.size });
+            }
         }
 
     return out;
@@ -1628,10 +2158,35 @@ bool ArchiveSwitching()
     return g_switching != 0;
 }
 
-static void ApplySeason(Season season)
+// Whether memory the game read an index into (or kept its copy in) is still plain
+// read-write memory: asked of Windows before it is touched. Reading freed memory under
+// an exception handler looked safe, but if the place has become a thread's stack guard
+// page, touching it uses the guard up and that thread crashes later, growing its stack.
+static bool StillData(const uint8_t* at, size_t size)
+{
+    static const uint8_t* knownFrom = NULL;
+    static const uint8_t* knownTo = NULL;
+    static bool knownGood = false;
+
+    if (at >= knownFrom && at + size <= knownTo)
+        return knownGood;
+
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (VirtualQuery(at, &mbi, sizeof(mbi)) != sizeof(mbi))
+        return false;
+
+    knownFrom = (const uint8_t*)mbi.BaseAddress;
+    knownTo = knownFrom + mbi.RegionSize;
+    knownGood = mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE;
+    return knownGood && at + size <= knownTo;
+}
+
+static Season ApplySeason()
 {
     int done = 0, gone = 0, unread = 0;
     AcquireSRWLockExclusive(&g_lock);
+    Season season = (Season)g_season;
     LocateCopies();
 
     for (IndexFile& f : g_files)
@@ -1650,7 +2205,7 @@ static void ApplySeason(Season season)
             for (int i = 0; i < r.lives; ++i)
             {
                 uint8_t now[20];
-                bool ours = SafeCopy(now, r.live[i], r.size);
+                bool ours = StillData(r.live[i], r.size) && SafeCopy(now, r.live[i], r.size);
                 bool known = false;
 
                 for (int s = 0; ours && s < SEASON_COUNT && !known; ++s)
@@ -1669,6 +2224,7 @@ static void ApplySeason(Season season)
     ReleaseSRWLockExclusive(&g_lock);
     InterlockedDecrement(&g_switching);
     Log("season %s: %d entries changed, %d no longer there, %d never read", SEASON_NAMES[season], done, gone, unread);
+    return season;
 }
 
 Season ArchiveSeason() { return (Season)g_season; }

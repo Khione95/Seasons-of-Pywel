@@ -1,0 +1,2 @@
+1.0.10
+- Updated for the game update of 4 November 2026. The season data is the same as 1.0.9.

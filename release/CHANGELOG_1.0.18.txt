@@ -1,0 +1,2 @@
+1.0.18
+- Updated for the game update of 26 November 2026. The season data is the same as 1.0.17: the plugin only download is enough. About 90 tree, plant and ground textures the update changed keep the game's own picture all year until the season data is made again

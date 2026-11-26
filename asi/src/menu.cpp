@@ -21,7 +21,10 @@
 // The day the HUD shows: a u32 in the game's data (it went 76 -> 77 with the
 // HUD; research/notes.md). Rva 6A6D218 before the 2026-10-30 update, 6E9A998 on its first build, 6E9C998 on the patch of 11:19 (found
 // again by the code that uses it).
-static const uintptr_t DAY_RVA = 0x6EA3998;
+// Since the game update of 2026-11-13 found in the running game: the HUD's date is a block of
+// u32s (day, hour, minute, ...; 64 bytes the game copies with two 32-byte moves, its second
+// half the same again), the day its first.
+static const uintptr_t DAY_RVA = 0x70DC128;
 
 static char g_ini[MAX_PATH];
 static volatile LONG g_auto = 1;         // the season by the day (or fixed)
@@ -103,7 +106,7 @@ static const int LENGTHS[] = { 3, 7, 14, 30, 45, 60, 90 };
 static const int LENGTH_COUNT = 7;
 static const int LENGTH_DEFAULT = 3;    // 30 days
 
-static int g_row = ROW_SEASON;
+static int g_row = ROW_MODE;        // not the season: by the day it is locked
 static int g_season = SUMMER;       // chosen in the menu (applied with Enter)
 
 // The calendar: each season lasts g_days in-game days (day 1 starts spring),
@@ -114,7 +117,8 @@ static volatile LONG g_days = 30;
 static Season SeasonOfDay(int day)
 {
     static const Season YEAR[SEASON_COUNT] = { SUMMER, AUTUMN, WINTER, SPRING };
-    return YEAR[((day - 1) / g_days) % SEASON_COUNT];
+    int index = day > 0 ? ((day - 1) / g_days) % SEASON_COUNT : 0;      // a day before the first (the calendar test): the first season
+    return YEAR[index];
 }
 
 static int NextSeasonDay(int day)
@@ -169,16 +173,29 @@ int GameDay()
     if (!ClimateKnownBuild())
         return 0;
 
+    uint32_t hour = 0, minute = 0;
+
     __try
     {
-        day = *(uint32_t*)((uintptr_t)GetModuleHandleW(NULL) + DAY_RVA);
+        const uint32_t* date = (const uint32_t*)((uintptr_t)GetModuleHandleW(NULL) + DAY_RVA);
+        day = date[0];
+        hour = date[1];
+        minute = date[2];
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         return 0;
     }
 
-    return day < 100000 ? (int)day : 0;
+    // The date the game starts with, before any world is loaded (the main menu): day 1,
+    // 12:00. Followed as a day, the season went to summer at the menu, a save in another
+    // season then loaded with summer's files and changed over as the loading screen
+    // ended. Not known yet, as on another game build. (A world's own day 1 at 12:00 is
+    // not known for one game minute.)
+    if (day == 1 && hour == 12 && minute == 0)
+        return 0;
+
+    return day < 100000 && hour < 24 && minute < 60 ? (int)day : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -496,7 +513,9 @@ static void SetSeason(Season season)
 // Choosing a season by hand fixes it (the calendar no longer changes it).
 static void Apply()
 {
-    if (g_row == ROW_SEASON)
+    // By the day the season is the calendar's: Enter on it changed the mode to Fixed
+    // without a word (the menu opened on that row).
+    if (g_row == ROW_SEASON && !Locked(ROW_SEASON))
     {
         InterlockedExchange(&g_auto, 0);
         SaveSettings();
@@ -508,6 +527,9 @@ static void Apply()
 
 static void Change(int step)
 {
+    if (Locked(g_row))
+        return;
+
     switch (g_row)
     {
     case ROW_MODE:

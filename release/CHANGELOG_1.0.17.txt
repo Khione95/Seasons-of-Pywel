@@ -1,0 +1,2 @@
+1.0.17
+- Updated for the game update of 19 November 2026. The season data is the same as 1.0.16: the plugin only download is enough

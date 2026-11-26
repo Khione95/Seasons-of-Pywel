@@ -66,6 +66,7 @@ struct Tracked
     uint32_t mipOffset;                 // the file's mip at the resource's mip 0 (the game may leave out the biggest)
     Season season;                      // the version it holds
     volatile LONG state;                // D3D12_RESOURCE_STATES the game left it in
+    int failures;                       // uploads of a season's version that did not get through
 };
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -521,6 +522,7 @@ static void Check(const D3D12_TEXTURE_COPY_LOCATION* dst, const D3D12_TEXTURE_CO
     {
         t->second.mips |= 1u << resourceMip;
         t->second.season = f.ref.season;
+        t->second.failures = 0;         // loaded anew by the game: the keeper may try again
     }
 
     ReleaseSRWLockExclusive(&g_lock);
@@ -663,10 +665,11 @@ struct Job
     UINT resourceMips;
     uint32_t mipOffset;
     D3D12_RESOURCE_STATES state;
+    Season before, target;              // the version it held, the one it is given
 };
 
 // One batch: the jobs' mips through one upload buffer and command list.
-static void Upload(std::vector<Job>& jobs, std::vector<std::vector<std::vector<uint8_t>>>& data)
+static bool Upload(std::vector<Job>& jobs, std::vector<std::vector<std::vector<uint8_t>>>& data)
 {
     UINT64 total = 0;
     std::vector<std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>> feet(jobs.size());
@@ -703,7 +706,7 @@ static void Upload(std::vector<Job>& jobs, std::vector<std::vector<std::vector<u
                                                  IID_PPV_ARGS(&upload))))
     {
         Log("gpu: no upload buffer (%llu bytes)", total);
-        return;
+        return false;
     }
 
     uint8_t* p = NULL;
@@ -788,19 +791,27 @@ static void Upload(std::vector<Job>& jobs, std::vector<std::vector<std::vector<u
     }
 
     --t_ours;
-
-    if (fence) fence->Release();
-    if (list) list->Release();
-    if (allocator) allocator->Release();
     CloseHandle(done);
 
+    // Not finished in time: the list may still be waiting on the graphics card's queue.
+    // Its allocator, the list and the buffer are kept (released, the card's driver would
+    // work on freed memory).
     if (finished)
+    {
+        if (fence) fence->Release();
+        if (list) list->Release();
+        if (allocator) allocator->Release();
         upload->Release();
+    }
     else
-        Log("gpu: an upload did not finish in 10 s (its buffer is kept)");
+        Log("gpu: an upload did not finish in 10 s (its buffer and command list are kept)");
+
+    return finished;
 }
 
 // Brings every tracked texture holding another season to `season`.
+static volatile LONG g_foreignLogged = 0;
+
 static void Bring(Season season)
 {
 
@@ -813,15 +824,52 @@ static void Bring(Season season)
         const Texture& tex = g_textures[t.texture];
         int file = tex.file[season] >= 0 ? tex.file[season] : tex.file[SUMMER];
 
-        if (file < 0 || g_files[file].ref.season == t.season || !t.mips)
+        if (file < 0 || g_files[file].ref.season == t.season || !t.mips || t.failures >= 3)
             continue;
 
-        res->AddRef();
-        all.push_back({ res, file, t.mips, t.resourceMips, t.mipOffset, (D3D12_RESOURCE_STATES)t.state });
+        // A texture the game is just letting go of: its last reference is gone and its
+        // destructor waits for this lock (the watcher). Its count going from 0 to 1 tells
+        // it: left alone - used, it was freed memory a moment later.
+        if (res->AddRef() == 1)
+            continue;
+
+        // On the graphics card the keeper works with. Told by the card, not by the device
+        // object: frame generation (DLSS's Streamline), OptiScaler and the like put a
+        // stand-in in front of the game's device, and the keeper's device is that stand-in
+        // while a texture names the real one - 1.0.14 compared the two objects and changed
+        // nothing on the card for those players (no winter ground snow, plants stuck in the
+        // season the game started with). Only another card (another plugin's test device
+        // on a second GPU) is left alone.
+        ID3D12Device* device = NULL;
+        bool ours = true;
+
+        if (SUCCEEDED(res->GetDevice(IID_PPV_ARGS(&device))) && device && device != g_device)
+        {
+            LUID theirs = device->GetAdapterLuid(), mine = g_device->GetAdapterLuid();
+            bool known = (theirs.LowPart || theirs.HighPart) && (mine.LowPart || mine.HighPart);
+            ours = !known || (theirs.LowPart == mine.LowPart && theirs.HighPart == mine.HighPart);
+        }
+
+        if (device)
+            device->Release();
+
+        if (!ours)
+        {
+            res->Release();
+
+            if (InterlockedExchange(&g_foreignLogged, 1) == 0)
+                Log("gpu: some of the game's textures are on another graphics card than the one first seen - those are not changed on the card "
+                    "(a season change shows on them as the game loads them anew)");
+
+            continue;
+        }
+
+        all.push_back({ res, file, t.mips, t.resourceMips, t.mipOffset, (D3D12_RESOURCE_STATES)t.state, t.season, g_files[file].ref.season });
         t.season = g_files[file].ref.season;
     }
 
     ReleaseSRWLockExclusive(&g_lock);
+    std::vector<Job> failed;
 
     DWORD started = GetTickCount();
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -845,13 +893,18 @@ static void Bring(Season season)
                 batch.push_back(all[i]);
                 data.push_back(std::move(mips));
             }
+            else
+                failed.push_back(all[i]);
         }
 
         // Batches of about 64 MB.
         if (!batch.empty() && (bytes > (64u << 20) || i == all.size()))
         {
-            Upload(batch, data);
-            done += batch.size();
+            if (Upload(batch, data))
+                done += batch.size();
+            else
+                failed.insert(failed.end(), batch.begin(), batch.end());
+
             batch.clear();
             data.clear();
             bytes = 0;
@@ -860,6 +913,27 @@ static void Bring(Season season)
 
     if (h != INVALID_HANDLE_VALUE)
         CloseHandle(h);
+
+    // What did not get through still holds its old version: tried again (three times),
+    // unless the game has loaded the texture anew meanwhile.
+    if (!failed.empty())
+    {
+        AcquireSRWLockExclusive(&g_lock);
+
+        for (const Job& j : failed)
+        {
+            auto it = g_tracked.find(j.resource);
+
+            if (it != g_tracked.end() && it->second.season == j.target)
+            {
+                it->second.season = j.before;
+                ++it->second.failures;
+            }
+        }
+
+        ReleaseSRWLockExclusive(&g_lock);
+        Log("gpu: %zu texture(s) could not be given %s's version - tried again", failed.size(), SEASON_NAMES[season]);
+    }
 
     for (Job& j : all)
         j.resource->Release();

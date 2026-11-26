@@ -36,7 +36,7 @@
 const wchar_t* const WEATHER_NAMES[WEATHER_UNKNOWN + 1] = { L"Rainy", L"Snowy", L"Windy", L"Fog", L"Cloudy", L"Sunny", L"Stormy",
                                                             L"Not known yet" };
 
-static const uintptr_t WEATHER_QUERY = 0x1937A00;
+static const uintptr_t WEATHER_QUERY = 0x1A36490;
 static const unsigned char QUERY_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57,
                                              0x48, 0x83, 0xEC, 0x60 };
 
@@ -44,7 +44,7 @@ static const unsigned char QUERY_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48,
 // (its start was a VEX instruction the hook library cannot move): rva
 // 40B8AE0, compose, then the effects' bookkeeping; the season's weather goes
 // in after.
-static const uintptr_t WEATHER_UPDATE = 0x40BC610;
+static const uintptr_t WEATHER_UPDATE = 0x42B6590;
 static const unsigned char UPDATE_START[] = { 0x48, 0x8B, 0xC4, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC,
                                               0x90, 0x00, 0x00, 0x00 };
 
@@ -588,6 +588,13 @@ static DWORD WINAPI DirectorThread(LPVOID)
                 Log("weather: day %d %.2f - snow depth %d%%, dry for %.1f game hours (as it was then)", day, hour,
                     (int)(then->depth * 100 + 0.5f), then->dry);
             }
+            else if (!g_history.empty() && lastTime >= 0 && time > lastTime && time - lastTime < 24.0)
+            {
+                // The same world, later the same day (a loading screen that moved the time
+                // on: travel, a story scene): the snow that lay there still lies.
+                Log("weather: day %d %.2f - no snow depth recorded for that time, %.1f game hours on from the last: kept at %d%%", day, hour,
+                    time - lastTime, (int)(g_depth * 100 + 0.5f));
+            }
             else if (!g_history.empty())
             {
                 g_depth = 0;
@@ -622,42 +629,80 @@ static DWORD WINAPI DirectorThread(LPVOID)
     }
 }
 
+// What stands at a function's start: 1 the bytes expected, 2 another plugin's hook (a
+// jump out of the game's own code: hooked on top of, it still works), 0 other code
+// (not unpacked yet as the game starts, or another game version).
+static int CodeAt(const uint8_t* at, const unsigned char* expected, size_t size)
+{
+    __try
+    {
+        if (memcmp(at, expected, size) == 0)
+            return 1;
+
+        const uint8_t* module = (const uint8_t*)GetModuleHandleW(NULL);
+        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(module + ((const IMAGE_DOS_HEADER*)module)->e_lfanew);
+        const uint8_t* target = NULL;
+
+        if (at[0] == 0xE9)
+            target = at + 5 + *(const int32_t*)(at + 1);
+        else if (at[0] == 0xFF && at[1] == 0x25)
+            target = *(const uint8_t* const*)(at + 6 + *(const int32_t*)(at + 2));
+        else if (at[0] == 0x48 && at[1] == 0xB8 && at[10] == 0xFF && at[11] == 0xE0)
+            target = *(const uint8_t* const*)(at + 2);
+
+        return target && !(target >= module && target < module + nt->OptionalHeader.SizeOfImage) ? 2 : 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
+    }
+}
+
 // Hooked once the game runs (its code is checked first: another version
-// might have something else there).
+// might have something else there). The places inside the game's weather
+// objects are this game build's, so on another build the weather is left alone.
+// Another plugin's hook on the same function is hooked on top of: before, its
+// jump read as "another game version" and the season's weather stayed off.
 static DWORD WINAPI HookThread(LPVOID)
 {
     uint8_t* module = (uint8_t*)GetModuleHandleW(NULL);
     uint8_t* query = module + WEATHER_QUERY;
     uint8_t* update = module + WEATHER_UPDATE;
 
-    for (int tries = 0; tries < 60; ++tries)
+    if (!ClimateKnownBuild())
     {
-        Sleep(2000);
-
-        if (memcmp(query, QUERY_START, sizeof(QUERY_START)) != 0)
-            continue;
-
-        if (MH_CreateHook(query, (void*)&HookQuery, (void**)&g_query) != MH_OK || MH_EnableHook(query) != MH_OK)
-            Log("weather: could not hook the HUD's weather query");
-        else
-            Log("weather: watching the HUD's weather");
-
-        MH_STATUS st = MH_UNKNOWN;
-
-        if (memcmp(update, UPDATE_START, sizeof(UPDATE_START)) != 0)
-            Log("weather: the game's weather update was not found (another game version?) - the season's weather is off");
-        else if ((st = MH_CreateHook(update, (void*)&HookUpdate, (void**)&g_update)) != MH_OK || (st = MH_EnableHook(update)) != MH_OK)
-            Log("weather: could not hook the game's weather update (%d)", (int)st);
-        else
-        {
-            Log("weather: the season's weather is on");
-            CloseHandle(CreateThread(NULL, 0, DirectorThread, NULL, 0, NULL));
-        }
-
+        Log("weather: another game version - the season's weather is off until the mod is updated");
         return 0;
     }
 
-    Log("weather: the HUD's weather query was not found (another game version?)");
+    int queryCode = 0, updateCode = 0;
+
+    for (int tries = 0; tries < 60 && !(queryCode && updateCode); ++tries)
+    {
+        Sleep(2000);
+        queryCode = CodeAt(query, QUERY_START, sizeof(QUERY_START));
+        updateCode = CodeAt(update, UPDATE_START, sizeof(UPDATE_START));
+    }
+
+    if (!queryCode)
+        Log("weather: the HUD's weather query is not the code expected - the menu does not show the game's weather");
+    else if (MH_CreateHook(query, (void*)&HookQuery, (void**)&g_query) != MH_OK || MH_EnableHook(query) != MH_OK)
+        Log("weather: could not hook the HUD's weather query");
+    else
+        Log("weather: watching the HUD's weather%s", queryCode == 2 ? " (on top of another plugin's hook)" : "");
+
+    MH_STATUS st = MH_UNKNOWN;
+
+    if (!updateCode)
+        Log("weather: the game's weather update is not the code expected - the season's weather is off");
+    else if ((st = MH_CreateHook(update, (void*)&HookUpdate, (void**)&g_update)) != MH_OK || (st = MH_EnableHook(update)) != MH_OK)
+        Log("weather: could not hook the game's weather update (%d)", (int)st);
+    else
+    {
+        Log("weather: the season's weather is on%s", updateCode == 2 ? " (on top of another plugin's hook)" : "");
+        CloseHandle(CreateThread(NULL, 0, DirectorThread, NULL, 0, NULL));
+    }
+
     return 0;
 }
 

@@ -1,4 +1,4 @@
-Seasons of Pywel 1.0.7 for Crimson Desert
+Seasons of Pywel 1.0.18 for Crimson Desert
 by Khione
 
 Four seasons that follow the in-game day, changing live while you play.
@@ -77,8 +77,17 @@ bin64\Seasons.ini and the folder bin64\Seasons.
 
 COMPATIBILITY
 - Works with and without ReShade / RenoDX (HDR included).
-- Mods that replace the same tree, grass or terrain colour textures may
-  look mixed in spring, autumn and winter.
-- Other weather mods may fight with the seasons' weather.
+- The season data is made from one version of the game. A texture the game
+  changes in an update keeps the game's own, new picture all year until the
+  data is made again; the log names those textures.
+- Another mod that replaces one of the same tree, grass or terrain colour
+  textures (through DMM) wins: its texture is shown all year, and the log
+  names it. Mods that change only a tree's far-away picture, its depth or
+  its model may look mixed with the season's colours.
+- A mod that replaces the game's climate texture: snow and temperatures are
+  still the seasons' own and may not match it.
+- Other weather mods may fight with the seasons' weather. Other plugins that
+  hook the same game functions are fine: the mod works on top of them.
 - A game update may move what the mod uses; it then turns those parts off
   (see the log) until it is updated.
+- The "plugin only" download needs the season data of 1.0.5 or later.
