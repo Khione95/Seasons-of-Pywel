@@ -1,0 +1,4 @@
+1.0.19
+- Fixed for the game update of 26 November 2026: the desert is recognised again (it keeps the game's own temperatures and weather), and deep snow starts and ends where you are again. 1.0.18 could not find where the camera is, after the update moved it.
+- The season data is the same as 1.0.17 and 1.0.18: the plugin only download is enough.
+- When the Control Menu (F5) opens, the log notes for a few seconds whether the game's frames reach the menu's drawing (a player's menu once opened without showing).

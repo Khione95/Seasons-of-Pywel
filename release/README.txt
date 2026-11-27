@@ -1,4 +1,4 @@
-Seasons of Pywel 1.0.18 for Crimson Desert
+Seasons of Pywel 1.0.19 for Crimson Desert
 by Khione
 
 Four seasons that follow the in-game day, changing live while you play.

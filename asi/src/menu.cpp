@@ -640,6 +640,7 @@ static DWORD WINAPI KeyThread(LPVOID)
     for (;;)
     {
         Sleep(30);
+        OverlayReport();
         HWND fg = GetForegroundWindow();
         DWORD pid = 0;
         GetWindowThreadProcessId(fg, &pid);

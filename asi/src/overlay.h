@@ -33,4 +33,7 @@ bool OverlayInit();
 void OverlaySetCallbacks(OverlayDrawFn draw, OverlayKeyFn key);
 void OverlaySetVisible(bool visible);
 bool OverlayVisible();
+
+// Logs what the overlay sees, once a second in the menu's first five seconds open.
+void OverlayReport();
 void OverlaySetDrawing(bool drawing);

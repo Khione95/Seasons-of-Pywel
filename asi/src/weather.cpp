@@ -380,8 +380,16 @@ static void ReadHour(uintptr_t manager)
     }
 }
 
+static volatile uintptr_t g_manager = 0;
+
+uintptr_t WeatherManager()
+{
+    return g_manager;
+}
+
 static void HookUpdate(uintptr_t manager, float dt)
 {
+    g_manager = manager;
     g_update(manager, dt);
     Season_(manager);
     ReadHour(manager);

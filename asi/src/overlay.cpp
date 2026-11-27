@@ -127,6 +127,12 @@ static volatile LONG g_legacyKeyCount = 0;
 // got no keys until the hotkey was pressed again.
 static volatile LONG g_drawnAt = 0, g_shownAt = 0, g_presentAt = 0, g_notDrawnLogged = 0;
 
+// For the status lines while the menu is open (OverlayReport): frames the game showed
+// through the hooked functions, those on the swap chain the menu is drawn on, frames the
+// menu was drawn on, and the last other swap chain seen.
+static volatile LONG g_presents = 0, g_ownPresents = 0, g_drawn = 0;
+static void* volatile g_otherSwapChain = NULL;
+
 static bool MenuOnScreen()
 {
     if (!g_visible)
@@ -436,7 +442,12 @@ static bool SameDevice(ID3D12Resource* buffer);
 static bool BufferIsOurs(ID3D12Resource* buffer)
 {
     if (!g_rs.deviceChecked)
+    {
         g_rs.deviceChecked = SameDevice(buffer) ? 1 : -1;
+
+        if (g_rs.deviceChecked < 0)
+            Log("overlay: the swap chain's buffers belong to another device - the menu is not drawn on them");
+    }
 
     return g_rs.deviceChecked > 0;
 }
@@ -533,6 +544,9 @@ static bool RenderDirect(IDXGISwapChain* self)
             TRACE_STEP("end draw");
             step = "draw";
             hr = g_rs.dc->EndDraw();
+
+            if (SUCCEEDED(hr))
+                InterlockedIncrement(&g_drawn);
             g_rs.dc->SetTarget(NULL);
             TRACE_STEP("release");
             g_rs.on12->ReleaseWrappedResources(&wrapped, 1);
@@ -979,6 +993,12 @@ static void Follow(IDXGISwapChain* self)
 static void BeforePresent(IDXGISwapChain* self)
 {
     InterlockedExchange(&g_presentAt, (LONG)GetTickCount());
+    InterlockedIncrement(&g_presents);
+
+    if (g_rs.ready && (IUnknown*)self == (IUnknown*)g_rs.swapChain)
+        InterlockedIncrement(&g_ownPresents);
+    else
+        g_otherSwapChain = self;
     AcquireSRWLockExclusive(&g_renderLock);
 
     if (!g_rs.ready && !g_rs.failed)
@@ -1346,6 +1366,33 @@ void OverlaySetVisible(bool visible)
 bool OverlayVisible()
 {
     return g_visible != 0;
+}
+
+// While the menu is open, its first five seconds: once a second, what the overlay sees -
+// so a log tells why a menu that opened did not show (called from the hotkey's thread).
+void OverlayReport()
+{
+    static LONG lastAt = 0, presents = 0, own = 0, drawn = 0;
+    DWORD now = GetTickCount();
+    LONG open = (LONG)(now - (DWORD)g_shownAt);
+
+    if (!g_visible || open > 5500 || (LONG)(now - (DWORD)lastAt) < 1000)
+        return;
+
+    bool first = open < 1000 && (LONG)((DWORD)lastAt - (DWORD)g_shownAt) < 0;
+    LONG p = g_presents, o = g_ownPresents, d = g_drawn;
+
+    if (!first)
+        Log("overlay status: open %ld ms - %ld frames shown through the hook (%ld on the menu's swap chain %p, the last other %p), "
+            "%ld drawn with the menu; last frame %ld ms ago, last drawn %ld ms ago; ready %d, failed %d, device %d, format %d",
+            open, p - presents, o - own, (void*)g_rs.swapChain, g_otherSwapChain, d - drawn,
+            (LONG)(now - (DWORD)g_presentAt), (LONG)(now - (DWORD)g_drawnAt), (int)g_rs.ready, (int)g_rs.failed,
+            (int)g_rs.deviceChecked, (int)g_rs.format);
+
+    lastAt = (LONG)now;
+    presents = p;
+    own = o;
+    drawn = d;
 }
 
 void OverlaySetDrawing(bool drawing)

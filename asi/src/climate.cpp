@@ -86,10 +86,17 @@ static bool g_snowRead = false;
 
 static float* Global(uintptr_t rva) { return (float*)((uintptr_t)GetModuleHandleW(NULL) + rva); }
 
-// The climate manager ([1471AEA58] +0x50 -> +0xF70) and the
-// camera it keeps (+0x1001F8: x, y, z). Before the 2026-10-30 update:
-// [146D69198] +0x40 -> +0xF68, the camera at +0x4001C8.
+// The climate manager ([1473F0D58] +0x50 -> +0xF48, rva 8807DA reads it) and
+// the camera it keeps (+0x1001F8: x, y, z). +0xF70 from the 2026-10-30 update to
+// the 2026-11-26 one (1.0.18 read the wrong place there: no desert, and deep
+// snow never started or ended where the player was); before it [146D69198]
+// +0x40 -> +0xF68, the camera at +0x4001C8. Once the game's weather update has
+// run, the manager it gets (weather.cpp) tells whether the place is right; if it
+// is not, the place is looked for (once) near it.
 static const uintptr_t CLIMATE_ROOT = 0x73F0D58;
+static const size_t HOLDER_SLOTS = 0x2000;
+static size_t g_managerSlot = 0xF48;
+static bool g_slotLogged = false;
 
 static bool Camera(float* x, float* z)
 {
@@ -97,7 +104,25 @@ static bool Camera(float* x, float* z)
     {
         uintptr_t root = *(uintptr_t*)((uintptr_t)GetModuleHandleW(NULL) + CLIMATE_ROOT);
         uintptr_t a = root ? *(uintptr_t*)(root + 0x50) : 0;
-        uintptr_t mgr = a ? *(uintptr_t*)(a + 0xF70) : 0;
+        uintptr_t mgr = a ? *(uintptr_t*)(a + g_managerSlot) : 0;
+        uintptr_t known = WeatherManager();
+
+        if (a && known && mgr != known)
+        {
+            mgr = 0;
+
+            for (size_t o = 0; o < HOLDER_SLOTS; o += 8)
+                if (*(uintptr_t*)(a + o) == known)
+                {
+                    if (!g_slotLogged)
+                        Log("climate: the climate manager is at +0x%zX of its holder (not +0x%zX)", o, g_managerSlot);
+
+                    g_slotLogged = true;
+                    g_managerSlot = o;
+                    mgr = known;
+                    break;
+                }
+        }
 
         if (!mgr)
             return false;

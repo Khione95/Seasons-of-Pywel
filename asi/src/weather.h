@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 // The weather where the player is, as the HUD shows it.
 enum Weather { RAINY, SNOWY, WINDY, FOG, CLOUDY, SUNNY, STORMY, WEATHER_UNKNOWN };
 
@@ -24,3 +26,7 @@ float WeatherHoursLeft();
 // The snow's depth (0..1): deeper while it snows in winter, melting after a
 // while without snow (on the game's clock).
 float WeatherSnowDepth();
+
+// The climate manager the game's weather update was last called with (0 before
+// the first update): the same object climate.cpp reaches from the climate root.
+uintptr_t WeatherManager();
